@@ -1,0 +1,157 @@
+#!/bin/zsh
+# interview-rec: start/stop a background recording for interview debriefs.
+#
+#   interview-rec start "Acme R1"              your mic only (runs in the background, no window)
+#   interview-rec start "Acme R1" --both       both sides: Meet audio + your mic (ask consent first!)
+#   interview-rec stop                         stop and save
+#   interview-rec transcribe [file]            transcribe (latest by default) with You / Interviewer labels
+#   interview-rec status / list                is a recording running? / list saved recordings
+#   interview-rec auto-install                 ask 5 min before each scheduled interview, stop 10 min after
+#   interview-rec auto-uninstall / schedule    turn auto mode off / show the interview schedule
+#
+# Recordings go to <repo>/Audio (git-ignored, so they never reach GitHub),
+# and each stop adds a playable entry to <repo>/Recordings.md (Obsidian-style embeds).
+# The recorder runs as ~/Applications/interview-rec.app, which holds the Microphone and
+# "System Audio Recording Only" permissions (no screen recording).
+
+set -u
+STATE="$HOME/.interview-rec"
+CONFIG="$STATE/config"
+# Defaults come from this script's location; the copy that launchd runs reads them from $CONFIG,
+# because background jobs cannot read ~/Documents.
+DIR="${0:A:h}"
+REC_ROOT="${INTERVIEW_REC_ROOT:-${DIR:h}}"
+SRC_DIR="$DIR"
+[[ -f "$CONFIG" && "$DIR" == "$STATE/bin" ]] && source "$CONFIG"
+OUT_DIR="$REC_ROOT/Audio"
+PAGE="$REC_ROOT/Recordings.md"
+APP="$HOME/Applications/interview-rec.app"
+PID_FILE="$STATE/pid"
+FILE_FILE="$STATE/file"
+MODE_FILE="$STATE/mode"
+LOG="$STATE/log"
+mkdir -p "$STATE"
+
+# Rebuild the recorder app from source when the source is newer (only possible from the source checkout).
+build_app() {
+  local src="$SRC_DIR/CallRecorder.swift" plist="$SRC_DIR/Info.plist" exe="$APP/Contents/MacOS/call-recorder"
+  [[ -r "$src" ]] || return 0
+  if [[ ! -x "$exe" || "$src" -nt "$exe" || "$plist" -nt "$exe" ]]; then
+    echo "Building interview-rec.app (macOS will ask for permissions again after a rebuild)…"
+    mkdir -p "$APP/Contents/MacOS"
+    cp "$plist" "$APP/Contents/Info.plist"
+    swiftc -O -o "$exe" "$src" 2>/dev/null || { echo "Build failed"; exit 1; }
+    codesign --force --sign - "$APP" >/dev/null 2>&1
+  fi
+}
+
+# Return success if a recording process from this tool is still alive.
+running() {
+  [[ -f "$PID_FILE" ]] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null
+}
+
+# Start a background recording named after the label and the current time; "--both" adds the other side.
+start() {
+  if running; then echo "Already recording: $(cat "$FILE_FILE")"; exit 1; fi
+  local label="${1:-Interview}" mode="${2:-mic}"
+  build_app
+  local file="$OUT_DIR/$(date '+%Y-%m-%d %H%M') ${label//\//-}.m4a"
+  local flags=(--page "$PAGE" --label "$label")
+  if [[ "$mode" == "--both" ]]; then
+    mode="both"
+    echo "⚠️  Both sides: ask first, e.g. \"Do you mind if I record this for my own notes?\" If they say no, stop and use mic-only."
+  else
+    mode="mic"; flags+=(--mic-only)
+  fi
+  echo "$file" >"$FILE_FILE"; echo "$mode" >"$MODE_FILE"; : >"$LOG"
+  # KEEP_TRACKS keeps your track and theirs next to the mix, so transcripts can label who spoke.
+  open -n -g -j --env KEEP_TRACKS=1 --stdout "$LOG" --stderr "$LOG" "$APP" --args "$file" "${flags[@]}"
+  for _ in {1..20}; do
+    pgrep -nf "$APP/Contents/MacOS/call-recorder" >"$PID_FILE" && break; sleep 0.25
+  done
+  sleep 2.5
+  if running; then echo "Recording ($mode): $file"; else echo "Failed to start:"; cat "$LOG"; rm -f "$PID_FILE"; exit 1; fi
+}
+
+# Stop the running recording and wait for it to be mixed, saved and added to the page.
+stop() {
+  if ! running; then echo "No recording running."; rm -f "$PID_FILE"; exit 1; fi
+  local pid="$(cat "$PID_FILE")"
+  kill -INT "$pid"
+  for _ in {1..240}; do kill -0 "$pid" 2>/dev/null || break; sleep 0.25; done   # mixing can take a while
+  rm -f "$PID_FILE"
+  grep -E '^(Saved|Sides|Added|Could not)' "$LOG" || { echo "Stop failed:"; cat "$LOG"; exit 1; }
+  local file="$(cat "$FILE_FILE")"
+  tidy_tracks "$file"
+  if [[ "$DIR" != "$STATE/bin" && -r "$SRC_DIR/transcribe.py" ]]; then   # background jobs can't run it
+    ( cd "$STATE" && PYTHONPATH="$STATE/whisperlib" HF_HUB_OFFLINE=1 nohup python3 "$SRC_DIR/transcribe.py" "$file" \
+        >"$STATE/transcribe.log" 2>&1 & )
+    echo "Transcribing in the background (a few minutes); it will be linked on the Recordings page."
+  else
+    echo "To transcribe later: interview-rec transcribe"
+  fi
+}
+
+# Move the kept per-side tracks into Audio/Tracks as "<name> - me.m4a" / "<name> - them.m4a".
+tidy_tracks() {
+  local file="$1" base="${1:r}" name="${1:t:r}"
+  mkdir -p "$OUT_DIR/Tracks" 2>/dev/null
+  [[ -f "$base.me.tmp.m4a" ]] && mv "$base.me.tmp.m4a" "$OUT_DIR/Tracks/$name - me.m4a" 2>/dev/null
+  [[ -f "$base.them.tmp.m4a" ]] && mv "$base.them.tmp.m4a" "$OUT_DIR/Tracks/$name - them.m4a" 2>/dev/null
+  return 0
+}
+
+# Transcribe a recording (default: the latest) in the foreground.
+transcribe() {
+  local file="${1:-$(cat "$FILE_FILE" 2>/dev/null)}"
+  [[ -f "$file" ]] || { echo "No recording found: $file"; exit 1; }
+  tidy_tracks "$file"
+  echo "Transcribing ${file:t} (a few minutes)…"
+  ( cd "$STATE" && PYTHONPATH="$STATE/whisperlib" HF_HUB_OFFLINE=1 python3 "$SRC_DIR/transcribe.py" "$file" 2>&1 | grep -v Warning )
+}
+
+# Show whether a recording is running, and where it is going.
+status() {
+  if running; then echo "Recording: $(cat "$FILE_FILE")"; else echo "Not recording."; fi
+}
+
+# Copy the scripts outside ~/Documents and install the launchd agent that runs the scheduler every minute.
+auto_install() {
+  build_app
+  mkdir -p "$STATE/bin" "$HOME/Library/LaunchAgents"
+  cp "$SRC_DIR/interview-rec" "$SRC_DIR/interview-rec-auto" "$STATE/bin/"
+  chmod +x "$STATE/bin/"*
+  printf 'REC_ROOT=%q\nSRC_DIR=%q\n' "$REC_ROOT" "$SRC_DIR" >"$CONFIG"
+  local plist="$HOME/Library/LaunchAgents/local.interview-rec.auto.plist"
+  cat >"$plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>local.interview-rec.auto</string>
+  <key>ProgramArguments</key><array><string>/bin/zsh</string><string>$STATE/bin/interview-rec-auto</string></array>
+  <key>StartInterval</key><integer>60</integer>
+  <key>StandardOutPath</key><string>$STATE/auto.log</string>
+  <key>StandardErrorPath</key><string>$STATE/auto.log</string>
+</dict></plist>
+PLIST
+  launchctl bootout "gui/$UID/local.interview-rec.auto" 2>/dev/null
+  launchctl bootstrap "gui/$UID" "$plist" && echo "Auto mode on: asks 5 min before each interview in $STATE/schedule.tsv, stops 10 min after."
+}
+
+# Remove the launchd agent.
+auto_uninstall() {
+  launchctl bootout "gui/$UID/local.interview-rec.auto" 2>/dev/null
+  rm -f "$HOME/Library/LaunchAgents/local.interview-rec.auto.plist" && echo "Auto mode off."
+}
+
+case "${1:-}" in
+  start)          start "${2:-Interview}" "${3:-mic}" ;;
+  stop)           stop ;;
+  status)         status ;;
+  transcribe)     transcribe "${2:-}" ;;
+  list)           ls -lh "$OUT_DIR" 2>/dev/null || echo "No recordings yet." ;;
+  auto-install)   auto_install ;;
+  auto-uninstall) auto_uninstall ;;
+  schedule)       cat "$STATE/schedule.tsv" 2>/dev/null || echo "No schedule yet." ;;
+  *)              sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//' ;;
+esac

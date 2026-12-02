@@ -1,0 +1,82 @@
+#!/bin/zsh
+# interview-rec-auto: run every minute by launchd (see `interview-rec auto-install`).
+#
+# Reads ~/.interview-rec/schedule.tsv, one interview per line (local time, tab-separated):
+#   2026-11-27 16:00<TAB>2026-11-27 17:00<TAB>Acme R2
+# 5 minutes before a start it asks (dialog): Both sides / My mic only / Skip, then starts recording.
+# 10 minutes after the end it stops that recording automatically and notifies you.
+# Testing: NOW="2026-11-27 15:56" DRY_RUN=1 interview-rec-auto  (prints instead of acting)
+
+set -u
+DIR="${0:A:h}"
+REC="$DIR/interview-rec"
+STATE="$HOME/.interview-rec"
+SCHEDULE="$STATE/schedule.tsv"
+DONE="$STATE/auto-done"          # lines: <key> asked|started|stopped [file]
+ASK_BEFORE=300                   # seconds before start to ask
+STOP_AFTER=600                   # seconds after end to stop
+mkdir -p "$STATE"; touch "$DONE"
+
+# Convert "YYYY-MM-DD HH:MM" (local time) to epoch seconds.
+epoch() { date -j -f "%Y-%m-%d %H:%M" "$1" +%s 2>/dev/null; }
+
+NOW_EPOCH="$( [[ -n "${NOW:-}" ]] && epoch "$NOW" || date +%s )"
+
+# Return success if <key> already has the given state in the done file.
+has() { grep -qF -- "$1 $2" "$DONE"; }
+
+# Record a state for <key> (optionally with the recording file).
+mark() { echo "$1 $2 ${3:-}" >>"$DONE"; }
+
+# Show a macOS notification.
+notify() {
+  [[ -n "${DRY_RUN:-}" ]] && { echo "NOTIFY: $1"; return; }
+  osascript -e "display notification \"$1\" with title \"interview-rec\"" >/dev/null 2>&1
+}
+
+# Ask how to record; prints "both", "mic" or "skip" (skip if no answer within 4 minutes).
+ask() {
+  local label="$1" at="$2"
+  [[ -n "${DRY_RUN:-}" ]] && { echo "${DRY_ANSWER:-both}"; return; }
+  local answer
+  answer="$(osascript -e "button returned of (display dialog \"$label starts at $at.\n\nRecord it? For both sides, ask them first: “Do you mind if I record this for my own notes?”\" with title \"interview-rec\" buttons {\"Skip\", \"My mic only\", \"Both sides\"} default button \"Both sides\" giving up after 240)" 2>/dev/null)"
+  case "$answer" in
+    "Both sides") echo both ;;
+    "My mic only") echo mic ;;
+    *) echo skip ;;
+  esac
+}
+
+[[ -f "$SCHEDULE" ]] || exit 0
+while IFS=$'\t' read -r start end label; do
+  [[ -z "${start:-}" || "$start" == \#* ]] && continue
+  local_start="$(epoch "$start")"; local_end="$(epoch "$end")"
+  [[ -z "$local_start" || -z "$local_end" ]] && continue
+  key="${start// /T}|${label// /_}"
+
+  # 1) Five minutes before (until the end): ask once, then start.
+  if (( NOW_EPOCH >= local_start - ASK_BEFORE && NOW_EPOCH < local_end )) && ! has "$key" asked; then
+    mark "$key" asked
+    if "$REC" status | grep -q '^Recording'; then notify "Already recording; not starting $label."; continue; fi
+    choice="$(ask "$label" "${start#* }")"
+    case "$choice" in
+      both|mic)
+        if [[ -n "${DRY_RUN:-}" ]]; then echo "START: $label ($choice)"; mark "$key" started "DRY"; continue; fi
+        out="$("$REC" start "$label" $([[ $choice == both ]] && echo --both) 2>&1 | tail -1)"
+        file="${out#*: }"
+        if [[ "$out" == Recording* ]]; then mark "$key" started "$file"; notify "Recording $label ($choice)."
+        else notify "Could not start recording $label."; fi ;;
+      *) notify "Not recording $label." ;;
+    esac
+  fi
+
+  # 2) Ten minutes after the end: stop the recording this job started (if it is still the running one).
+  if (( NOW_EPOCH >= local_end + STOP_AFTER )) && has "$key" started && ! has "$key" stopped; then
+    mark "$key" stopped
+    file="$(grep -F -- "$key started" "$DONE" | tail -1 | cut -d' ' -f3-)"
+    if [[ -n "${DRY_RUN:-}" ]]; then echo "STOP: $label"; continue; fi
+    if "$REC" status | grep -qF -- "$file"; then
+      "$REC" stop >/dev/null 2>&1 && notify "Saved $label. It's on the Recordings page."
+    fi
+  fi
+done <"$SCHEDULE"

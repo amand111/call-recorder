@@ -1,0 +1,13 @@
+# Never commit recordings, transcripts or the generated index
+Audio/
+Transcripts/
+Recordings.md
+*.m4a
+*.wav
+*.mp3
+
+# Build output
+.build/
+*.app/
+__pycache__/
+.DS_Store

@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>local.interview-rec.call-recorder</string>
+	<key>CFBundleName</key>
+	<string>interview-rec</string>
+	<key>CFBundleExecutable</key>
+	<string>call-recorder</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>Records the call audio for your own interview debriefs.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Records your voice for your own interview debriefs.</string>
+</dict>
+</plist>
